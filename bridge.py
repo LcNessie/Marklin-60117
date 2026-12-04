@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import logging.handlers
 import signal
 import socket
 import sys
@@ -255,12 +256,37 @@ def main() -> int:
         action="store_true",
         help="Do not log every individual CAN frame",
     )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Write rotating logs to a file (e.g. /run/marklin-bridge/bridge.log in RAM)",
+    )
+    parser.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=1_048_576,
+        help="Max size in bytes per log file before rotating (default: 1048576, keeps 1 backup)",
+    )
     args = parser.parse_args()
+
+    handlers: list[logging.Handler] | None = None
+    datefmt = "%H:%M:%S"
+    if args.log_file:
+        handlers = [
+            logging.handlers.RotatingFileHandler(
+                args.log_file,
+                maxBytes=args.log_max_bytes,
+                backupCount=1,
+                encoding="utf-8",
+            )
+        ]
+        datefmt = "%Y-%m-%d %H:%M:%S"
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
+        datefmt=datefmt,
+        handlers=handlers,
     )
 
     bridge = MarklinTcpBridge(
