@@ -63,12 +63,14 @@ class MarklinTcpBridge:
         self.reconnect_delay = reconnect_delay
         self.log_frames = log_frames
 
-        self.clients: dict[asyncio.StreamWriter, str] = {}
+        self.clients: dict[asyncio.StreamWriter, tuple[str, asyncio.Lock]] = {}
         self.upstream_writer: asyncio.StreamWriter | None = None
         self.upstream_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
 
-    async def send_to_marklin(self, frame: bytes, source_label: str) -> None:
+    async def send_to_marklin(
+        self, frame: bytes, source_label: str, source_writer: asyncio.StreamWriter
+    ) -> None:
         async with self.upstream_lock:
             writer = self.upstream_writer
             if writer is None or writer.is_closing():
@@ -78,24 +80,41 @@ class MarklinTcpBridge:
                 writer.write(frame)
                 await writer.drain()
                 if self.log_frames:
-                    log.info("LAN (%s) -> 60117: %s", source_label, _fmt_frame(frame))
+                    peer_count = sum(1 for w in self.clients if w is not source_writer)
+                    suffix = f" (+{peer_count} LAN)" if peer_count else ""
+                    log.info("LAN (%s) -> 60117%s: %s", source_label, suffix, _fmt_frame(frame))
             except OSError as exc:
                 log.warning("Write to 60117 failed (%s); closing upstream", exc)
                 self._close_writer(writer)
                 if self.upstream_writer is writer:
                     self.upstream_writer = None
+                return
 
-    async def broadcast_to_clients(self, frame: bytes) -> None:
-        if self.log_frames:
+        await self.broadcast_to_clients(frame, exclude=source_writer, log_frame=False)
+
+    async def broadcast_to_clients(
+        self,
+        frame: bytes,
+        *,
+        exclude: asyncio.StreamWriter | None = None,
+        log_frame: bool = True,
+    ) -> None:
+        if log_frame and self.log_frames:
             log.info("60117 -> LAN (%d): %s", len(self.clients), _fmt_frame(frame))
         if not self.clients:
             return
         dead: list[asyncio.StreamWriter] = []
-        for writer, label in list(self.clients.items()):
+        for writer, (label, lock) in list(self.clients.items()):
+            if writer is exclude:
+                continue
             try:
-                writer.write(frame)
-                await writer.drain()
-            except OSError as exc:
+                async with lock:
+                    if writer.is_closing():
+                        dead.append(writer)
+                        continue
+                    writer.write(frame)
+                    await asyncio.wait_for(writer.drain(), timeout=2.0)
+            except (asyncio.TimeoutError, OSError) as exc:
                 log.warning("Write to client %s failed (%s); dropping client", label, exc)
                 dead.append(writer)
         for writer in dead:
@@ -108,12 +127,12 @@ class MarklinTcpBridge:
         peer = writer.get_extra_info("peername")
         label = f"{peer[0]}:{peer[1]}" if peer else "unknown"
         _tune_socket(writer)
-        self.clients[writer] = label
+        self.clients[writer] = (label, asyncio.Lock())
         log.info("Client connected: %s (total=%d)", label, len(self.clients))
         try:
             while not self.stop_event.is_set():
                 frame = await reader.readexactly(FRAME_LEN)
-                await self.send_to_marklin(frame, label)
+                await self.send_to_marklin(frame, label, writer)
         except asyncio.IncompleteReadError as exc:
             if exc.partial:
                 log.warning(

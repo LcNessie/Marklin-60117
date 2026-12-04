@@ -52,6 +52,7 @@ DEVICE_TYPES = {
     0x0030: "Mobile Station 2",
     0x0032: "Mobile Station 2",
     0x0033: "Mobile Station 2",
+    0x0035: "Mobile Station WLAN",
     0x0040: "S88/LinkS88",
     0x0050: "CS2-GUI",
     0x0051: "CS2/CS3",
