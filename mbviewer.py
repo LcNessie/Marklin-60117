@@ -789,16 +789,16 @@ def render_dashboard(state: LayoutState, now: float) -> str:
 
     # --- 1. Header Bar ---
     if state.connected:
-        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {g.ok} LINK UP {RESET}"
+        link_badge = f"{BG_GREEN}{FG_WHITE}{BOLD} {g.ok} LINK UP {RESET}"
     else:
         link_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} RECONNECTING {RESET}"
 
     if state.track_power == "GO":
-        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {g.ok} TRACK GO {RESET}"
+        pwr_badge = f"{BG_GREEN}{FG_WHITE}{BOLD} {g.ok} TRACK GO {RESET}"
     elif state.track_power == "STOP":
         pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} TRACK STOP {RESET}"
     elif state.track_power == "HALT":
-        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} {g.warn} TRACK HALT {RESET}"
+        pwr_badge = f"{BG_YELLOW}{FG_BLACK} {g.warn} TRACK HALT {RESET}"
     elif state.track_power == "OVERLOAD":
         pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.fire} OVERLOAD {RESET}"
     else:

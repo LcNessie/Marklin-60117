@@ -92,7 +92,9 @@ def _read_iface_info(iface: str) -> dict[str, str | None]:
     return info
 
 
-def _tune_socket(writer: asyncio.StreamWriter) -> None:
+def _tune_socket(
+    writer: asyncio.StreamWriter, *, aggressive_keepalive: bool = False
+) -> None:
     sock = writer.get_extra_info("socket")
     if sock is None:
         return
@@ -104,6 +106,20 @@ def _tune_socket(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
         pass
+    if aggressive_keepalive:
+        # Detect a powered-off 60117 / dropped wlan0 in ~19s instead of Linux's 2h default
+        for opt_name, val in (
+            ("TCP_KEEPIDLE", 10),
+            ("TCP_KEEPINTVL", 3),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 10_000),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except OSError:
+                    pass
 
 
 def _fmt_frame(raw: bytes) -> str:
@@ -242,7 +258,7 @@ class MarklinTcpBridge:
                     asyncio.open_connection(self.marklin_ip, self.marklin_port),
                     timeout=5.0,
                 )
-                _tune_socket(writer)
+                _tune_socket(writer, aggressive_keepalive=True)
                 local = writer.get_extra_info("sockname")
                 self.upstream_writer = writer
                 self.upstream_local = f"{local[0]}:{local[1]}" if local else None

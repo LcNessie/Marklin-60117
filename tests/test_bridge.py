@@ -169,6 +169,20 @@ class TestMarklinTcpBridge(unittest.IsolatedAsyncioTestCase):
         finally:
             w_cli.close()
 
+    async def test_upstream_socket_keepalive_and_nodelay_enabled(self) -> None:
+        """Upstream 60117 socket must have TCP_NODELAY and SO_KEEPALIVE enabled."""
+        self.assertIsNotNone(self.bridge.upstream_writer)
+        sock = self.bridge.upstream_writer.get_extra_info("socket")
+        self.assertIsNotNone(sock)
+        self.assertNotEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+        self.assertNotEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE), 10)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL), 3)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
