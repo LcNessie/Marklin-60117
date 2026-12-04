@@ -714,7 +714,9 @@ def render_speed_bar(speed: int, bar_width: int = 18) -> str:
 
 def render_dashboard(state: LayoutState, now: float) -> str:
     term = shutil.get_terminal_size((100, 30))
-    width = max(64, term.columns)
+    # Keep strictly < term.columns so VT100 delayed-wrap + ESC[K never erases the right border,
+    # and cap at 112 cols so widescreen terminals stay compact and readable.
+    width = min(max(64, term.columns - 1), 112)
     height = max(18, term.lines)
 
     lines: list[str] = []
@@ -862,8 +864,9 @@ def render_dashboard(state: LayoutState, now: float) -> str:
             )
         )
     else:
-        # Cap visible loco rows on small terminals so the event log stays visible
-        max_locos = max(3, min(len(sorted_locos), height - len(lines) - 10))
+        # Cap visible loco rows on shorter terminals so Turnouts + Live Feed + Footer always fit
+        # Reserve: 1 (loco bottom) + 3 (turnouts) + 4 (min feed) + 1 (footer) = 9
+        max_locos = max(1, min(len(sorted_locos), height - len(lines) - 9))
         bar_w = 18 if width >= 88 else 12
         for loco in sorted_locos[:max_locos]:
             if loco.direction == 1:
@@ -912,9 +915,8 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     lines.append(box_bottom(width, FG_MAGENTA))
 
     # --- 5. Live CAN Event Log (fills remaining height) ---
-    # Reserve 1 line for footer bar
-    log_box_height = max(4, height - len(lines) - 1)
-    log_rows = max(1, log_box_height - 2)
+    # Reserve: 2 (feed top+bottom) + 1 (footer) = 3
+    log_rows = max(1, height - len(lines) - 3)
 
     filter_note = "clean view" if state.clean_feed else "all frames"
     lines.append(box_top(f"Live CAN Feed ({filter_note})", width, FG_GRAY))
