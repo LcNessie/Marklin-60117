@@ -15,15 +15,81 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import logging.handlers
+import pathlib
+import re
 import signal
 import socket
+import subprocess
 import sys
+import time
 
 from can_frame import FRAME_LEN, CanFrame
 
+BRIDGE_VERSION = "0.2.0"
+
 log = logging.getLogger("bridge")
+
+
+def _read_iface_info(iface: str) -> dict[str, str | None]:
+    """Read Linux interface state, IPv4, and Wi-Fi SSID using stdlib only."""
+    info: dict[str, str | None] = {
+        "interface": iface,
+        "status": "UNKNOWN",
+        "ip": None,
+        "ssid": None,
+    }
+    if sys.platform != "linux":
+        return info
+
+    oper = pathlib.Path(f"/sys/class/net/{iface}/operstate")
+    if oper.exists():
+        try:
+            raw = oper.read_text(encoding="utf-8", errors="ignore").strip().upper()
+            if raw in ("UP", "DOWN", "UNKNOWN"):
+                info["status"] = raw
+        except OSError:
+            pass
+    else:
+        info["status"] = "DOWN"
+        return info
+
+    try:
+        out = subprocess.check_output(
+            ["ip", "-4", "-o", "addr", "show", "dev", iface],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            info["ip"] = m.group(1)
+    except Exception:
+        pass
+
+    if iface.startswith("wl"):
+        for cmd, pattern in (
+            (["iwgetid", "-r", iface], None),
+            (["iw", "dev", iface, "link"], r"^\s*SSID:\s*(.+)$"),
+        ):
+            try:
+                out = subprocess.check_output(
+                    cmd, text=True, stderr=subprocess.DEVNULL, timeout=1.5
+                )
+                if pattern is None:
+                    ssid = out.strip()
+                else:
+                    m = re.search(pattern, out, re.MULTILINE)
+                    ssid = m.group(1).strip() if m else ""
+                if ssid:
+                    info["ssid"] = ssid
+                    break
+            except Exception:
+                continue
+
+    return info
 
 
 def _tune_socket(writer: asyncio.StreamWriter) -> None:
@@ -56,6 +122,9 @@ class MarklinTcpBridge:
         listen_port: int,
         reconnect_delay: float = 2.0,
         log_frames: bool = True,
+        status_port: int = 15732,
+        marklin_iface: str = "wlan0",
+        home_iface: str = "eth0",
     ) -> None:
         self.marklin_ip = marklin_ip
         self.marklin_port = marklin_port
@@ -63,9 +132,21 @@ class MarklinTcpBridge:
         self.listen_port = listen_port
         self.reconnect_delay = reconnect_delay
         self.log_frames = log_frames
+        self.status_port = status_port
+        self.marklin_iface = marklin_iface
+        self.home_iface = home_iface
 
+        self.started_at = time.monotonic()
         self.clients: dict[asyncio.StreamWriter, tuple[str, asyncio.Lock]] = {}
         self.upstream_writer: asyncio.StreamWriter | None = None
+        self.upstream_local: str | None = None
+        self.upstream_since: float = 0.0
+        self.upstream_reconnects: int = 0
+        self.frames_from_marklin: int = 0
+        self.frames_to_marklin: int = 0
+        self._iface_cache_ts: float = 0.0
+        self._iface_cache: dict[str, dict[str, str | None]] = {}
+
         self.upstream_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
 
@@ -80,6 +161,7 @@ class MarklinTcpBridge:
             try:
                 writer.write(frame)
                 await writer.drain()
+                self.frames_to_marklin += 1
                 if self.log_frames:
                     peer_count = sum(1 for w in self.clients if w is not source_writer)
                     suffix = f" (+{peer_count} LAN)" if peer_count else ""
@@ -163,6 +245,8 @@ class MarklinTcpBridge:
                 _tune_socket(writer)
                 local = writer.get_extra_info("sockname")
                 self.upstream_writer = writer
+                self.upstream_local = f"{local[0]}:{local[1]}" if local else None
+                self.upstream_since = time.monotonic()
                 log.info(
                     "Connected to 60117 at %s:%d (local %s)",
                     self.marklin_ip,
@@ -172,6 +256,7 @@ class MarklinTcpBridge:
 
                 while not self.stop_event.is_set():
                     frame = await reader.readexactly(FRAME_LEN)
+                    self.frames_from_marklin += 1
                     await self.broadcast_to_clients(frame)
             except asyncio.IncompleteReadError as exc:
                 log.warning(
@@ -184,10 +269,13 @@ class MarklinTcpBridge:
             finally:
                 if self.upstream_writer is writer:
                     self.upstream_writer = None
+                    self.upstream_local = None
+                    self.upstream_since = 0.0
                 if writer is not None:
                     self._close_writer(writer)
 
             if not self.stop_event.is_set():
+                self.upstream_reconnects += 1
                 log.info("Reconnecting to 60117 in %.1fs ...", self.reconnect_delay)
                 try:
                     await asyncio.wait_for(self.stop_event.wait(), timeout=self.reconnect_delay)
@@ -201,6 +289,92 @@ class MarklinTcpBridge:
         except Exception:
             pass
 
+    async def _get_iface_snapshot(self) -> dict[str, dict[str, str | None]]:
+        now = time.monotonic()
+        if not self._iface_cache or (now - self._iface_cache_ts) >= 5.0:
+            m_info, h_info = await asyncio.gather(
+                asyncio.to_thread(_read_iface_info, self.marklin_iface),
+                asyncio.to_thread(_read_iface_info, self.home_iface),
+            )
+            self._iface_cache = {
+                "marklin": m_info,
+                "lan": h_info,
+            }
+            self._iface_cache_ts = time.monotonic()
+        return self._iface_cache
+
+    async def build_status(self) -> dict:
+        now = time.monotonic()
+        ifaces = await self._get_iface_snapshot()
+        m_if = ifaces["marklin"]
+        h_if = ifaces["lan"]
+        upstream_up = (
+            self.upstream_writer is not None and not self.upstream_writer.is_closing()
+        )
+        client_labels = [label for label, _ in self.clients.values()]
+        return {
+            "version": BRIDGE_VERSION,
+            "uptime_sec": round(now - self.started_at, 1),
+            "marklin": {
+                "interface": m_if["interface"],
+                "status": m_if["status"],
+                "ip": m_if["ip"],
+                "ssid": m_if["ssid"],
+                "target_ip": self.marklin_ip,
+                "target_port": self.marklin_port,
+                "upstream_connected": upstream_up,
+                "upstream_local": self.upstream_local,
+                "upstream_uptime_sec": round(now - self.upstream_since, 1) if upstream_up and self.upstream_since else 0.0,
+                "reconnects": self.upstream_reconnects,
+                "frames_rx": self.frames_from_marklin,
+                "frames_tx": self.frames_to_marklin,
+            },
+            "lan": {
+                "interface": h_if["interface"],
+                "status": h_if["status"],
+                "ip": h_if["ip"],
+                "listen_host": self.listen_host,
+                "listen_port": self.listen_port,
+                "client_count": len(client_labels),
+                "clients": client_labels,
+            },
+        }
+
+    async def handle_status_http(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            req_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+            if not req_line:
+                return
+            # Drain remaining request headers (capped)
+            for _ in range(32):
+                line = await asyncio.wait_for(reader.readline(), timeout=1.0)
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+            parts = req_line.decode("ascii", errors="replace").split()
+            path = parts[1] if len(parts) >= 2 else "/"
+            if path not in ("/", "/status", "/status.json"):
+                body = b'{"error":"not found"}\n'
+                status_line = "HTTP/1.1 404 Not Found"
+            else:
+                payload = await self.build_status()
+                body = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+                status_line = "HTTP/1.1 200 OK"
+            header = (
+                f"{status_line}\r\n"
+                f"Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Access-Control-Allow-Origin: *\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(header + body)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            self._close_writer(writer)
+
     async def run(self) -> None:
         server = await asyncio.start_server(
             self.handle_client,
@@ -211,6 +385,17 @@ class MarklinTcpBridge:
         addrs = ", ".join(str(s.getsockname()) for s in (server.sockets or []))
         log.info("Listening for LAN TCP clients on %s", addrs)
 
+        status_server: asyncio.Server | None = None
+        if self.status_port > 0:
+            status_server = await asyncio.start_server(
+                self.handle_status_http,
+                host=self.listen_host,
+                port=self.status_port,
+                reuse_address=True,
+            )
+            s_addrs = ", ".join(str(s.getsockname()) for s in (status_server.sockets or []))
+            log.info("Serving HTTP JSON /status on %s", s_addrs)
+
         upstream_task = asyncio.create_task(self.upstream_loop())
         try:
             await self.stop_event.wait()
@@ -218,6 +403,8 @@ class MarklinTcpBridge:
             log.info("Shutting down bridge ...")
             upstream_task.cancel()
             server.close()
+            if status_server is not None:
+                status_server.close()
             for writer in list(self.clients.keys()):
                 self._close_writer(writer)
             self.clients.clear()
@@ -225,6 +412,8 @@ class MarklinTcpBridge:
                 self._close_writer(self.upstream_writer)
             await asyncio.gather(upstream_task, return_exceptions=True)
             await server.wait_closed()
+            if status_server is not None:
+                await status_server.wait_closed()
 
 
 def main() -> int:
@@ -267,6 +456,22 @@ def main() -> int:
         default=1_048_576,
         help="Max size in bytes per log file before rotating (default: 1048576, keeps 1 backup)",
     )
+    parser.add_argument(
+        "--status-port",
+        type=int,
+        default=15732,
+        help="HTTP JSON /status port for bridge health (default: 15732, 0 to disable)",
+    )
+    parser.add_argument(
+        "--marklin-iface",
+        default="wlan0",
+        help="Pi network interface facing the 60117 (default: wlan0)",
+    )
+    parser.add_argument(
+        "--home-iface",
+        default="eth0",
+        help="Pi network interface facing the home LAN (default: eth0)",
+    )
     args = parser.parse_args()
 
     handlers: list[logging.Handler] | None = None
@@ -295,6 +500,9 @@ def main() -> int:
         listen_host=args.listen_host,
         listen_port=args.listen_port,
         log_frames=not args.quiet,
+        status_port=args.status_port,
+        marklin_iface=args.marklin_iface,
+        home_iface=args.home_iface,
     )
 
     async def runner() -> None:

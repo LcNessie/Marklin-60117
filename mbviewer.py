@@ -19,13 +19,17 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
 import os
 import re
 import select
 import shutil
 import socket
 import sys
+import threading
 import time
+import unicodedata
+import urllib.request
 from dataclasses import dataclass, field
 
 from can_frame import (
@@ -69,13 +73,28 @@ BG_GRAY = f"{ESC}[100m"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
+def char_width(ch: str) -> int:
+    """Terminal display column width of a single character (handles emojis & CJK)."""
+    cp = ord(ch)
+    if cp < 32 or (0x7F <= cp < 0xA0):
+        return 0
+    if unicodedata.combining(ch) or cp in (0xFE0E, 0xFE0F, 0x200D):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    if 0x1F300 <= cp <= 0x1FAFF:
+        return 2
+    return 1
+
+
 def vis_len(text: str) -> int:
-    """Visible character length excluding ANSI escape codes."""
-    return len(ANSI_RE.sub("", text))
+    """Visible display width in terminal columns, excluding ANSI escape codes."""
+    clean = ANSI_RE.sub("", text)
+    return sum(char_width(ch) for ch in clean)
 
 
 def pad_or_trim(text: str, width: int) -> str:
-    """Pad with spaces or trim ANSI-styled text to an exact visible width."""
+    """Pad with spaces or trim ANSI-styled text to an exact visible column width."""
     if width <= 0:
         return ""
     vlen = vis_len(text)
@@ -83,7 +102,7 @@ def pad_or_trim(text: str, width: int) -> str:
         return text
     if vlen < width:
         return text + (" " * (width - vlen))
-    # Trim while preserving ANSI codes
+    # Trim while preserving ANSI codes and respecting 2-column emojis
     out: list[str] = []
     seen = 0
     i = 0
@@ -94,14 +113,19 @@ def pad_or_trim(text: str, width: int) -> str:
             out.append(m.group(0))
             i = m.end()
             continue
-        if seen < target:
-            out.append(text[i])
-            seen += 1
-        elif seen == target and width >= 1:
-            out.append("…")
-            seen += 1
+        ch = text[i]
+        w = char_width(ch)
+        if seen + w <= target:
+            out.append(ch)
+            seen += w
+        else:
+            if width >= 1:
+                out.append("…")
+                seen += 1
             break
         i += 1
+    if seen < width:
+        out.append(" " * (width - seen))
     out.append(RESET)
     return "".join(out)
 
@@ -275,6 +299,9 @@ class LayoutState:
         self.rx_count = 0
         self.tx_count = 0
         self.rx_times: collections.deque[float] = collections.deque()
+
+        self.bridge_status: dict | None = None
+        self.bridge_status_ts: float = 0.0
 
         self.track_power = "UNKNOWN"  # "GO", "STOP", "HALT", "OVERLOAD", "UNKNOWN"
         self.track_proto: int | None = None
@@ -624,7 +651,7 @@ class LayoutState:
 # --- Renderer ---
 def box_top(title: str, width: int, accent: str = FG_CYAN) -> str:
     label = f" {BOLD}{title}{RESET}{accent} "
-    label_vis = len(title) + 2
+    label_vis = vis_len(title) + 2
     rem = max(0, width - 3 - label_vis)
     return f"{accent}╭─{label}{'─' * rem}╮{RESET}"
 
@@ -662,26 +689,26 @@ def render_dashboard(state: LayoutState, now: float) -> str:
 
     # --- 1. Header Bar ---
     if state.connected:
-        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} LINK UP {RESET}"
+        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} 🟢 LINK UP {RESET}"
     else:
-        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} RECONNECTING {RESET}"
+        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔴 RECONNECTING {RESET}"
 
     if state.track_power == "GO":
-        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} ● TRACK GO {RESET}"
+        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} 🟢 TRACK GO {RESET}"
     elif state.track_power == "STOP":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} ■ TRACK STOP {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔴 TRACK STOP {RESET}"
     elif state.track_power == "HALT":
-        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} ◆ TRACK HALT {RESET}"
+        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} 🟡 TRACK HALT {RESET}"
     elif state.track_power == "OVERLOAD":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} ! OVERLOAD ! {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔥 OVERLOAD {RESET}"
     else:
-        pwr_badge = f"{BG_GRAY}{FG_WHITE} ○ TRACK ??? {RESET}"
+        pwr_badge = f"{BG_GRAY}{FG_WHITE} 😵 TRACK ??? {RESET}"
 
     mode_badge = (
         f"{FG_YELLOW}[CONTROL]{RESET}" if state.control_enabled else f"{FG_GRAY}[MONITOR]{RESET}"
     )
 
-    lines.append(box_top("Märklin 60117 CAN Monitor", width, FG_CYAN))
+    lines.append(box_top("🚂 Märklin 60117 CAN Monitor", width, FG_CYAN))
     header_l1 = (
         f"{link_badge} {pwr_badge}  "
         f"{FG_WHITE}{state.host}:{state.port}{RESET}  "
@@ -706,6 +733,56 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     lines.append(box_line(header_l1, width, FG_CYAN))
     lines.append(box_line(header_l2, width, FG_CYAN))
     lines.append(box_bottom(width, FG_CYAN))
+
+    # --- 1b. Two-Leg Pi Bridge Health (from optional HTTP /status) ---
+    bs = state.bridge_status
+    if bs and (now - state.bridge_status_ts) < 10.0:
+        b_ver = bs.get("version", "?")
+        b_up = int(bs.get("uptime_sec", 0))
+        b_up_str = fmt_uptime(now - b_up, now)
+        m_leg = bs.get("marklin", {})
+        l_leg = bs.get("lan", {})
+
+        m_iface = m_leg.get("interface", "wlan0")
+        m_st = m_leg.get("status", "UNKNOWN")
+        m_icon = "🟢" if m_st == "UP" else ("🔴" if m_st == "DOWN" else "😵")
+        m_ssid = f" ({m_leg['ssid']})" if m_leg.get("ssid") else ""
+        m_ip = m_leg.get("ip") or "N/A"
+        up_ok = m_leg.get("upstream_connected", False)
+        up_txt = f"{FG_GREEN}🟢 UP{RESET}" if up_ok else f"{FG_RED}🔴 DOWN{RESET}"
+        m_rx = m_leg.get("frames_rx", 0)
+        m_tx = m_leg.get("frames_tx", 0)
+
+        l_iface = l_leg.get("interface", "eth0")
+        l_st = l_leg.get("status", "UNKNOWN")
+        l_icon = "🟢" if l_st == "UP" else ("🔴" if l_st == "DOWN" else "😵")
+        l_ip = l_leg.get("ip") or state.host
+        clients = l_leg.get("clients", [])
+        # Show unique client IPs cleanly
+        client_ips = list(dict.fromkeys(c.split(":")[0] for c in clients))
+        clients_str = ", ".join(client_ips[:4]) + (f" +{len(client_ips) - 4}" if len(client_ips) > 4 else "")
+
+        lines.append(box_top(f"Bridge Health (v{b_ver} · up {b_up_str})", width, FG_YELLOW))
+        lines.append(
+            box_line(
+                f"{BOLD}{m_iface}:{RESET} {m_icon} {m_st}{m_ssid}  "
+                f"{FG_GRAY}{m_ip}->{m_leg.get('target_ip', '?')}{RESET}  "
+                f"60117: {up_txt}  "
+                f"{FG_GRAY}RX:{m_rx} TX:{m_tx}{RESET}",
+                width,
+                FG_YELLOW,
+            )
+        )
+        lines.append(
+            box_line(
+                f"{BOLD}{l_iface}:{RESET}  {l_icon} {l_st}  "
+                f"{FG_GRAY}{l_ip}:{l_leg.get('listen_port', 15731)}{RESET}  "
+                f"Clients ({len(clients)}): {FG_CYAN}{clients_str or 'none'}{RESET}",
+                width,
+                FG_YELLOW,
+            )
+        )
+        lines.append(box_bottom(width, FG_YELLOW))
 
     # --- 2. CAN Bus Devices ---
     lines.append(box_top(f"CAN Bus Devices ({len(state.devices)})", width, FG_BLUE))
@@ -866,8 +943,34 @@ def make_accessory_cmd(uid: int, position: int, power: int) -> bytes:
     return make_frame(0x0B, payload, hash_val=VIEWER_HASH, dlc=6)
 
 
+def _start_status_poller(
+    state: LayoutState, host: str, status_port: int, stop_flag: threading.Event
+) -> threading.Thread | None:
+    if status_port <= 0:
+        return None
+    url = f"http://{host}:{status_port}/status"
+
+    def _poll() -> None:
+        while not stop_flag.is_set():
+            try:
+                with urllib.request.urlopen(url, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        state.bridge_status = data
+                        state.bridge_status_ts = time.monotonic()
+            except Exception:
+                pass
+            stop_flag.wait(2.0)
+
+    t = threading.Thread(target=_poll, name="bridge-status-poller", daemon=True)
+    t.start()
+    return t
+
+
 def run_viewer(args: argparse.Namespace) -> int:
     state = LayoutState(args.host, args.port, args.control)
+    status_stop = threading.Event()
+    _start_status_poller(state, args.host, args.status_port, status_stop)
     sock: socket.socket | None = None
     rx_buf = b""
     next_connect_at = 0.0
@@ -1013,6 +1116,7 @@ def run_viewer(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             return 0
         finally:
+            status_stop.set()
             if sock is not None:
                 try:
                     sock.close()
@@ -1034,6 +1138,12 @@ def main() -> int:
         type=int,
         default=15731,
         help="Bridge TCP port (default: 15731)",
+    )
+    parser.add_argument(
+        "--status-port",
+        type=int,
+        default=15732,
+        help="Bridge HTTP JSON /status port for 2-leg Pi health (default: 15732, 0 to disable)",
     )
     parser.add_argument(
         "--control",
