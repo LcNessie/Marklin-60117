@@ -313,14 +313,75 @@ class ConfigStream:
     buf: bytearray = field(default_factory=bytearray)
 
 
+@dataclass(frozen=True)
+class GlyphSet:
+    tl: str
+    tr: str
+    bl: str
+    br: str
+    h: str
+    v: str
+    bar_full: str
+    bar_empty: str
+    dot: str
+    ok: str
+    bad: str
+    warn: str
+    unk: str
+    fire: str
+    fwd: str
+    rev: str
+    dash: str
+    straight: str
+    diverge: str
+    ellipsis: str
+    title: str
+
+
+GLYPHS_EMOJI = GlyphSet(
+    tl="╭", tr="╮", bl="╰", br="╯", h="─", v="│",
+    bar_full="█", bar_empty="░", dot="●",
+    ok="🟢", bad="🔴", warn="🟡", unk="😵", fire="🔥",
+    fwd="▶", rev="◀", dash="—", straight="↑ STR", diverge="↱ DIV",
+    ellipsis="…", title="🚂 Märklin 60117 CAN Monitor",
+)
+
+# 100% IBM CP437 / Consolas / Lucida Console safe (zero '?' in classic Windows conhost.exe)
+GLYPHS_CLASSIC = GlyphSet(
+    tl="┌", tr="┐", bl="└", br="┘", h="─", v="│",
+    bar_full="█", bar_empty="░", dot="■",
+    ok="*", bad="■", warn="!", unk="?", fire="!",
+    fwd=">", rev="<", dash="-", straight="STR", diverge="DIV",
+    ellipsis=".", title="Märklin 60117 CAN Monitor",
+)
+
+GLYPHS_ASCII = GlyphSet(
+    tl="+", tr="+", bl="+", br="+", h="-", v="|",
+    bar_full="#", bar_empty="-", dot="*",
+    ok="*", bad="X", warn="!", unk="?", fire="!",
+    fwd=">", rev="<", dash="-", straight="STR", diverge="DIV",
+    ellipsis=".", title="Marklin 60117 CAN Monitor",
+)
+
+
+def _select_glyphs(style: str | None) -> GlyphSet:
+    if style == "emoji":
+        return GLYPHS_EMOJI
+    if style == "classic":
+        return GLYPHS_CLASSIC
+    if style == "ascii":
+        return GLYPHS_ASCII
+    return GLYPHS_EMOJI if _supports_emoji() else GLYPHS_CLASSIC
+
+
 class LayoutState:
     def __init__(
-        self, host: str, port: int, control_enabled: bool, use_emoji: bool | None = None
+        self, host: str, port: int, control_enabled: bool, style: str | None = None
     ) -> None:
         self.host = host
         self.port = port
         self.control_enabled = control_enabled
-        self.use_emoji = _supports_emoji() if use_emoji is None else use_emoji
+        self.glyphs = _select_glyphs(style)
 
         self.started_at = time.monotonic()
         self.connected = False
@@ -596,7 +657,11 @@ class LayoutState:
                 loco.direction = d
             loco.last_seen = now
             if f.response:
-                arrow = f"{FG_CYAN}▶ FWD{RESET}" if d == 1 else (f"{FG_MAGENTA}◀ REV{RESET}" if d == 2 else f"dir={d}")
+                arrow = (
+                    f"{FG_CYAN}{self.glyphs.fwd} FWD{RESET}"
+                    if d == 1
+                    else (f"{FG_MAGENTA}{self.glyphs.rev} REV{RESET}" if d == 2 else f"dir={d}")
+                )
                 self.add_event(
                     f"{FG_CYAN}DIR   {RESET} {loco.name:<16s} -> {arrow}",
                     is_chatter=not changed,
@@ -681,23 +746,23 @@ class LayoutState:
 
 
 # --- Renderer ---
-def box_top(title: str, width: int, accent: str = FG_CYAN) -> str:
+def box_top(title: str, width: int, g: GlyphSet, accent: str = FG_CYAN) -> str:
     label = f" {BOLD}{title}{RESET}{accent} "
     label_vis = vis_len(title) + 2
     rem = max(0, width - 3 - label_vis)
-    return f"{accent}╭─{label}{'─' * rem}╮{RESET}"
+    return f"{accent}{g.tl}{g.h}{label}{g.h * rem}{g.tr}{RESET}"
 
 
-def box_line(content: str, width: int, accent: str = FG_CYAN) -> str:
+def box_line(content: str, width: int, g: GlyphSet, accent: str = FG_CYAN) -> str:
     inner = max(0, width - 4)
-    return f"{accent}│{RESET} {pad_or_trim(content, inner)} {accent}│{RESET}"
+    return f"{accent}{g.v}{RESET} {pad_or_trim(content, inner)} {accent}{g.v}{RESET}"
 
 
-def box_bottom(width: int, accent: str = FG_CYAN) -> str:
-    return f"{accent}╰{'─' * max(0, width - 2)}╯{RESET}"
+def box_bottom(width: int, g: GlyphSet, accent: str = FG_CYAN) -> str:
+    return f"{accent}{g.bl}{g.h * max(0, width - 2)}{g.br}{RESET}"
 
 
-def render_speed_bar(speed: int, bar_width: int = 18) -> str:
+def render_speed_bar(speed: int, g: GlyphSet, bar_width: int = 18) -> str:
     ratio = max(0.0, min(1.0, speed / 1000.0))
     filled = int(round(ratio * bar_width))
     empty = bar_width - filled
@@ -709,7 +774,7 @@ def render_speed_bar(speed: int, bar_width: int = 18) -> str:
         color = FG_YELLOW
     else:
         color = FG_RED
-    return f"{color}{'█' * filled}{FG_GRAY}{'░' * empty}{RESET}"
+    return f"{color}{g.bar_full * filled}{FG_GRAY}{g.bar_empty * empty}{RESET}"
 
 
 def render_dashboard(state: LayoutState, now: float) -> str:
@@ -718,45 +783,38 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     # and cap at 112 cols so widescreen terminals stay compact and readable.
     width = min(max(64, term.columns - 1), 112)
     height = max(18, term.lines)
+    g = state.glyphs
 
     lines: list[str] = []
 
     # --- 1. Header Bar ---
-    em = state.use_emoji
-    ic_ok = "🟢" if em else "●"
-    ic_bad = "🔴" if em else "■"
-    ic_warn = "🟡" if em else "◆"
-    ic_unk = "😵" if em else "○"
-    ic_fire = "🔥" if em else "!"
-    title_str = "🚂 Märklin 60117 CAN Monitor" if em else "Märklin 60117 CAN Monitor"
-
     if state.connected:
-        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {ic_ok} LINK UP {RESET}"
+        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {g.ok} LINK UP {RESET}"
     else:
-        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_bad} RECONNECTING {RESET}"
+        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} RECONNECTING {RESET}"
 
     if state.track_power == "GO":
-        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {ic_ok} TRACK GO {RESET}"
+        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {g.ok} TRACK GO {RESET}"
     elif state.track_power == "STOP":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_bad} TRACK STOP {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} TRACK STOP {RESET}"
     elif state.track_power == "HALT":
-        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} {ic_warn} TRACK HALT {RESET}"
+        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} {g.warn} TRACK HALT {RESET}"
     elif state.track_power == "OVERLOAD":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_fire} OVERLOAD {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.fire} OVERLOAD {RESET}"
     else:
-        pwr_badge = f"{BG_GRAY}{FG_WHITE} {ic_unk} TRACK ??? {RESET}"
+        pwr_badge = f"{BG_GRAY}{FG_WHITE} {g.unk} TRACK ??? {RESET}"
 
     mode_badge = (
         f"{FG_YELLOW}[CONTROL]{RESET}" if state.control_enabled else f"{FG_GRAY}[MONITOR]{RESET}"
     )
 
-    lines.append(box_top(title_str, width, FG_CYAN))
+    lines.append(box_top(g.title, width, g, FG_CYAN))
     header_l1 = (
         f"{link_badge} {pwr_badge}  "
         f"{FG_WHITE}{state.host}:{state.port}{RESET}  "
         f"{mode_badge}"
     )
-    proto_str = decode_track_proto(state.track_proto) if state.track_proto is not None else "—"
+    proto_str = decode_track_proto(state.track_proto) if state.track_proto is not None else g.dash
     telem_parts = []
     if 1 in state.telemetry:
         telem_parts.append(f"I=0x{state.telemetry[1]:04X}")
@@ -764,17 +822,17 @@ def render_dashboard(state: LayoutState, now: float) -> str:
         telem_parts.append(f"U=0x{state.telemetry[3]:04X}")
     if 4 in state.telemetry:
         telem_parts.append(f"T=0x{state.telemetry[4]:04X}")
-    telem_str = f"  {FG_GRAY}│{RESET}  Telem: {' '.join(telem_parts)}" if telem_parts else ""
+    telem_str = f"  {FG_GRAY}{g.v}{RESET}  Telem: {' '.join(telem_parts)}" if telem_parts else ""
     header_l2 = (
         f"{FG_GRAY}Uptime:{RESET} {fmt_uptime(state.started_at, now)}  "
-        f"{FG_GRAY}│{RESET}  {FG_GRAY}RX:{RESET} {state.rx_count} ({state.rx_rate(now):.1f}/s)  "
+        f"{FG_GRAY}{g.v}{RESET}  {FG_GRAY}RX:{RESET} {state.rx_count} ({state.rx_rate(now):.1f}/s)  "
         f"{FG_GRAY}TX:{RESET} {state.tx_count}  "
-        f"{FG_GRAY}│{RESET}  {FG_GRAY}Proto:{RESET} {proto_str}"
+        f"{FG_GRAY}{g.v}{RESET}  {FG_GRAY}Proto:{RESET} {proto_str}"
         f"{telem_str}"
     )
-    lines.append(box_line(header_l1, width, FG_CYAN))
-    lines.append(box_line(header_l2, width, FG_CYAN))
-    lines.append(box_bottom(width, FG_CYAN))
+    lines.append(box_line(header_l1, width, g, FG_CYAN))
+    lines.append(box_line(header_l2, width, g, FG_CYAN))
+    lines.append(box_bottom(width, g, FG_CYAN))
 
     # --- 1b. Two-Leg Pi Bridge Health (from optional HTTP /status) ---
     bs = state.bridge_status
@@ -787,24 +845,24 @@ def render_dashboard(state: LayoutState, now: float) -> str:
 
         m_iface = m_leg.get("interface", "wlan0")
         m_st = m_leg.get("status", "UNKNOWN")
-        m_icon = f"{FG_GREEN}{ic_ok}{RESET}" if m_st == "UP" else (f"{FG_RED}{ic_bad}{RESET}" if m_st == "DOWN" else f"{FG_YELLOW}{ic_unk}{RESET}")
+        m_icon = f"{FG_GREEN}{g.ok}{RESET}" if m_st == "UP" else (f"{FG_RED}{g.bad}{RESET}" if m_st == "DOWN" else f"{FG_YELLOW}{g.unk}{RESET}")
         m_ssid = f" ({m_leg['ssid']})" if m_leg.get("ssid") else ""
         m_ip = m_leg.get("ip") or "N/A"
         up_ok = m_leg.get("upstream_connected", False)
-        up_txt = f"{FG_GREEN}{ic_ok} UP{RESET}" if up_ok else f"{FG_RED}{ic_bad} DOWN{RESET}"
+        up_txt = f"{FG_GREEN}{g.ok} UP{RESET}" if up_ok else f"{FG_RED}{g.bad} DOWN{RESET}"
         m_rx = m_leg.get("frames_rx", 0)
         m_tx = m_leg.get("frames_tx", 0)
 
         l_iface = l_leg.get("interface", "eth0")
         l_st = l_leg.get("status", "UNKNOWN")
-        l_icon = f"{FG_GREEN}{ic_ok}{RESET}" if l_st == "UP" else (f"{FG_RED}{ic_bad}{RESET}" if l_st == "DOWN" else f"{FG_YELLOW}{ic_unk}{RESET}")
+        l_icon = f"{FG_GREEN}{g.ok}{RESET}" if l_st == "UP" else (f"{FG_RED}{g.bad}{RESET}" if l_st == "DOWN" else f"{FG_YELLOW}{g.unk}{RESET}")
         l_ip = l_leg.get("ip") or state.host
         clients = l_leg.get("clients", [])
         # Show unique client IPs cleanly
         client_ips = list(dict.fromkeys(c.split(":")[0] for c in clients))
         clients_str = ", ".join(client_ips[:4]) + (f" +{len(client_ips) - 4}" if len(client_ips) > 4 else "")
 
-        lines.append(box_top(f"Bridge Health (v{b_ver} · up {b_up_str})", width, FG_YELLOW))
+        lines.append(box_top(f"Bridge Health (v{b_ver} | up {b_up_str})", width, g, FG_YELLOW))
         lines.append(
             box_line(
                 f"{BOLD}{m_iface}:{RESET} {m_icon} {m_st}{m_ssid}  "
@@ -812,6 +870,7 @@ def render_dashboard(state: LayoutState, now: float) -> str:
                 f"60117: {up_txt}  "
                 f"{FG_GRAY}RX:{m_rx} TX:{m_tx}{RESET}",
                 width,
+                g,
                 FG_YELLOW,
             )
         )
@@ -821,24 +880,25 @@ def render_dashboard(state: LayoutState, now: float) -> str:
                 f"{FG_GRAY}{l_ip}:{l_leg.get('listen_port', 15731)}{RESET}  "
                 f"Clients ({len(clients)}): {FG_CYAN}{clients_str or 'none'}{RESET}",
                 width,
+                g,
                 FG_YELLOW,
             )
         )
-        lines.append(box_bottom(width, FG_YELLOW))
+        lines.append(box_bottom(width, g, FG_YELLOW))
 
     # --- 2. CAN Bus Devices ---
-    lines.append(box_top(f"CAN Bus Devices ({len(state.devices)})", width, FG_BLUE))
+    lines.append(box_top(f"CAN Bus Devices ({len(state.devices)})", width, g, FG_BLUE))
     if not state.devices:
         msg = (
             f"{FG_YELLOW}Waiting for PING replies... (press 'p' to ping){RESET}"
             if state.connected
             else f"{FG_RED}{state.conn_error or 'Connecting to bridge...'}{RESET}"
         )
-        lines.append(box_line(msg, width, FG_BLUE))
+        lines.append(box_line(msg, width, g, FG_BLUE))
     else:
         for dev in sorted(state.devices.values(), key=lambda d: (d.dev_type, d.uid)):
             age = now - dev.last_seen
-            dot = f"{FG_GREEN}●{RESET}" if age < 30 else f"{FG_YELLOW}●{RESET}"
+            dot = f"{FG_GREEN}{g.dot}{RESET}" if age < 30 else f"{FG_YELLOW}{g.dot}{RESET}"
             ver = f"v{dev.ver_hi}.{dev.ver_lo}"
             row = (
                 f"{dot} {BOLD}{dev.name:<22s}{RESET} "
@@ -846,20 +906,21 @@ def render_dashboard(state: LayoutState, now: float) -> str:
                 f"{FG_GRAY}uid=0x{dev.uid:08X}  hash=0x{dev.hash_val:04X}  "
                 f"seen {fmt_age(dev.last_seen, now)} ago{RESET}"
             )
-            lines.append(box_line(row, width, FG_BLUE))
-    lines.append(box_bottom(width, FG_BLUE))
+            lines.append(box_line(row, width, g, FG_BLUE))
+    lines.append(box_bottom(width, g, FG_BLUE))
 
     # --- 3. Locomotives ---
     sorted_locos = sorted(
         state.locos.values(),
         key=lambda l: (0 if l.speed > 0 else 1, l.roster_idx, l.uid),
     )
-    lines.append(box_top(f"Locomotives ({len(sorted_locos)})", width, FG_GREEN))
+    lines.append(box_top(f"Locomotives ({len(sorted_locos)})", width, g, FG_GREEN))
     if not sorted_locos:
         lines.append(
             box_line(
-                f"{FG_GRAY}No locos yet — press 'r' to pull MS2 lokliste or drive a loco.{RESET}",
+                f"{FG_GRAY}No locos yet - press 'r' to pull MS2 lokliste or drive a loco.{RESET}",
                 width,
+                g,
                 FG_GREEN,
             )
         )
@@ -870,14 +931,14 @@ def render_dashboard(state: LayoutState, now: float) -> str:
         bar_w = 18 if width >= 88 else 12
         for loco in sorted_locos[:max_locos]:
             if loco.direction == 1:
-                dir_txt = f"{FG_CYAN}▶ FWD{RESET}"
+                dir_txt = f"{FG_CYAN}{g.fwd} FWD{RESET}"
             elif loco.direction == 2:
-                dir_txt = f"{FG_MAGENTA}◀ REV{RESET}"
+                dir_txt = f"{FG_MAGENTA}{g.rev} REV{RESET}"
             else:
-                dir_txt = f"{FG_GRAY}· ---{RESET}"
+                dir_txt = f"{FG_GRAY}. ---{RESET}"
 
             pct = loco.speed / 10.0
-            bar = render_speed_bar(loco.speed, bar_w)
+            bar = render_speed_bar(loco.speed, g, bar_w)
             fn_badges = " ".join(
                 f"{BG_YELLOW}{FG_BLACK} F{fn} {RESET}" for fn in sorted(loco.funcs)
             )
@@ -887,39 +948,40 @@ def render_dashboard(state: LayoutState, now: float) -> str:
                 f"{FG_GRAY}0x{loco.uid:04X}{RESET} "
                 f"{dir_txt}  {bar} {pct:5.1f}%  {fn_badges}"
             )
-            lines.append(box_line(row, width, FG_GREEN))
+            lines.append(box_line(row, width, g, FG_GREEN))
         if len(sorted_locos) > max_locos:
             lines.append(
                 box_line(
                     f"{FG_GRAY}... and {len(sorted_locos) - max_locos} more locos{RESET}",
                     width,
+                    g,
                     FG_GREEN,
                 )
             )
-    lines.append(box_bottom(width, FG_GREEN))
+    lines.append(box_bottom(width, g, FG_GREEN))
 
     # --- 4. DCC Turnouts ---
-    lines.append(box_top("Turnouts (DCC 1-5)", width, FG_MAGENTA))
+    lines.append(box_top("Turnouts (DCC 1-5)", width, g, FG_MAGENTA))
     chips: list[str] = []
     for t in sorted(state.turnouts.values(), key=lambda x: (x.proto, x.address)):
         if t.position is None:
-            chip = f"{FG_GRAY}[#{t.address} —]{RESET}"
+            chip = f"{FG_GRAY}[#{t.address} {g.dash}]{RESET}"
         elif t.position == 1:
             style = f"{BG_GREEN}{FG_BLACK}{BOLD}" if t.energized else f"{FG_GREEN}{BOLD}"
-            chip = f"{style}[#{t.address} ↑ STR]{RESET}"
+            chip = f"{style}[#{t.address} {g.straight}]{RESET}"
         else:
             style = f"{BG_YELLOW}{FG_BLACK}{BOLD}" if t.energized else f"{FG_YELLOW}{BOLD}"
-            chip = f"{style}[#{t.address} ↱ DIV]{RESET}"
+            chip = f"{style}[#{t.address} {g.diverge}]{RESET}"
         chips.append(chip)
-    lines.append(box_line("  ".join(chips), width, FG_MAGENTA))
-    lines.append(box_bottom(width, FG_MAGENTA))
+    lines.append(box_line("  ".join(chips), width, g, FG_MAGENTA))
+    lines.append(box_bottom(width, g, FG_MAGENTA))
 
     # --- 5. Live CAN Event Log (fills remaining height) ---
     # Reserve: 2 (feed top+bottom) + 1 (footer) = 3
     log_rows = max(1, height - len(lines) - 3)
 
     filter_note = "clean view" if state.clean_feed else "all frames"
-    lines.append(box_top(f"Live CAN Feed ({filter_note})", width, FG_GRAY))
+    lines.append(box_top(f"Live CAN Feed ({filter_note})", width, g, FG_GRAY))
     visible_events = [
         (ts, txt)
         for ts, txt, is_chatter in state.events
@@ -927,10 +989,10 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     ]
     tail = visible_events[-log_rows:]
     for ts, txt in tail:
-        lines.append(box_line(f"{FG_GRAY}{ts}{RESET} {txt}", width, FG_GRAY))
+        lines.append(box_line(f"{FG_GRAY}{ts}{RESET} {txt}", width, g, FG_GRAY))
     for _ in range(log_rows - len(tail)):
-        lines.append(box_line("", width, FG_GRAY))
-    lines.append(box_bottom(width, FG_GRAY))
+        lines.append(box_line("", width, g, FG_GRAY))
+    lines.append(box_bottom(width, g, FG_GRAY))
 
     # --- 6. Footer / Hotkeys ---
     if state.status_banner and now < state.status_banner_until:
@@ -1010,8 +1072,8 @@ def _start_status_poller(
 
 
 def run_viewer(args: argparse.Namespace) -> int:
-    use_emoji = True if args.emoji else (False if args.no_emoji else None)
-    state = LayoutState(args.host, args.port, args.control, use_emoji=use_emoji)
+    style = "emoji" if args.emoji else ("ascii" if args.ascii else ("classic" if args.no_emoji else None))
+    state = LayoutState(args.host, args.port, args.control, style=style)
     status_stop = threading.Event()
     _start_status_poller(state, args.host, args.status_port, status_stop)
     sock: socket.socket | None = None
@@ -1197,12 +1259,17 @@ def main() -> int:
     emoji_group.add_argument(
         "--emoji",
         action="store_true",
-        help="Force color emojis on (default: auto-detected from terminal)",
+        help="Force rounded boxes + color emojis (for Windows Terminal / IDE / Linux)",
     )
     emoji_group.add_argument(
         "--no-emoji",
         action="store_true",
-        help="Use crisp single-width Unicode symbols instead of color emojis",
+        help="Force classic CP437 box-drawing glyphs (safe in classic Windows CMD/PowerShell)",
+    )
+    emoji_group.add_argument(
+        "--ascii",
+        action="store_true",
+        help="Force pure 7-bit ASCII borders and symbols",
     )
     args = parser.parse_args()
     return run_viewer(args)
