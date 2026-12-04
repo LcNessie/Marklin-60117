@@ -34,3 +34,6 @@ Thumbs.db
 
 # Configuration
 config.ini
+
+# Local session notes
+HANDOFF.md
