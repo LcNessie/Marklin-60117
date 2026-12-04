@@ -163,25 +163,39 @@ def decode_track_proto(mask: int) -> str:
     return "+".join(parts) if parts else f"0x{mask:02X}"
 
 
+def _supports_emoji() -> bool:
+    """Detect whether the terminal supports color emojis (DirectWrite / modern TTY)."""
+    if sys.platform != "win32":
+        return True
+    return bool(
+        os.environ.get("WT_SESSION")
+        or os.environ.get("TERM_PROGRAM") in ("vscode", "WezTerm", "Alacritty")
+        or os.environ.get("ConEmuPID")
+    )
+
+
 # --- Platform terminal helpers (pure stdlib) ---
 class TerminalIO:
-    """Handles VT100 activation, alternate screen, and non-blocking keypresses."""
+    """Handles VT100 activation, UTF-8 codepage, alternate screen, and keypresses."""
 
     def __init__(self) -> None:
         self._is_win = sys.platform == "win32"
+        self._win_old_out_cp: int | None = None
+        self._win_old_in_cp: int | None = None
         self._posix_fd: int | None = None
         self._posix_old_attrs = None
         self._active = False
 
     def __enter__(self) -> "TerminalIO":
+        if self._is_win:
+            self._enable_windows_vt_and_utf8()
+
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
 
-        if self._is_win:
-            self._enable_windows_vt()
-        else:
+        if not self._is_win:
             import termios
             import tty
 
@@ -201,17 +215,32 @@ class TerminalIO:
             sys.stdout.write(f"{RESET}{ESC}[?25h{ESC}[?1049l")
             sys.stdout.flush()
             self._active = False
-        if not self._is_win and self._posix_fd is not None and self._posix_old_attrs is not None:
+        if self._is_win:
+            try:
+                import ctypes
+
+                kernel32 = ctypes.windll.kernel32
+                if self._win_old_out_cp:
+                    kernel32.SetConsoleOutputCP(self._win_old_out_cp)
+                if self._win_old_in_cp:
+                    kernel32.SetConsoleCP(self._win_old_in_cp)
+            except Exception:
+                pass
+        elif self._posix_fd is not None and self._posix_old_attrs is not None:
             import termios
 
             termios.tcsetattr(self._posix_fd, termios.TCSADRAIN, self._posix_old_attrs)
 
-    @staticmethod
-    def _enable_windows_vt() -> None:
+    def _enable_windows_vt_and_utf8(self) -> None:
         try:
             import ctypes
 
             kernel32 = ctypes.windll.kernel32
+            self._win_old_out_cp = kernel32.GetConsoleOutputCP()
+            self._win_old_in_cp = kernel32.GetConsoleCP()
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+
             STD_OUTPUT_HANDLE = -11
             ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
             handle = kernel32.GetStdHandle(STD_OUTPUT_HANDLE)
@@ -285,10 +314,13 @@ class ConfigStream:
 
 
 class LayoutState:
-    def __init__(self, host: str, port: int, control_enabled: bool) -> None:
+    def __init__(
+        self, host: str, port: int, control_enabled: bool, use_emoji: bool | None = None
+    ) -> None:
         self.host = host
         self.port = port
         self.control_enabled = control_enabled
+        self.use_emoji = _supports_emoji() if use_emoji is None else use_emoji
 
         self.started_at = time.monotonic()
         self.connected = False
@@ -688,27 +720,35 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     lines: list[str] = []
 
     # --- 1. Header Bar ---
+    em = state.use_emoji
+    ic_ok = "🟢" if em else "●"
+    ic_bad = "🔴" if em else "■"
+    ic_warn = "🟡" if em else "◆"
+    ic_unk = "😵" if em else "○"
+    ic_fire = "🔥" if em else "!"
+    title_str = "🚂 Märklin 60117 CAN Monitor" if em else "Märklin 60117 CAN Monitor"
+
     if state.connected:
-        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} 🟢 LINK UP {RESET}"
+        link_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {ic_ok} LINK UP {RESET}"
     else:
-        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔴 RECONNECTING {RESET}"
+        link_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_bad} RECONNECTING {RESET}"
 
     if state.track_power == "GO":
-        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} 🟢 TRACK GO {RESET}"
+        pwr_badge = f"{BG_GREEN}{FG_BLACK}{BOLD} {ic_ok} TRACK GO {RESET}"
     elif state.track_power == "STOP":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔴 TRACK STOP {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_bad} TRACK STOP {RESET}"
     elif state.track_power == "HALT":
-        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} 🟡 TRACK HALT {RESET}"
+        pwr_badge = f"{BG_YELLOW}{FG_BLACK}{BOLD} {ic_warn} TRACK HALT {RESET}"
     elif state.track_power == "OVERLOAD":
-        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} 🔥 OVERLOAD {RESET}"
+        pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {ic_fire} OVERLOAD {RESET}"
     else:
-        pwr_badge = f"{BG_GRAY}{FG_WHITE} 😵 TRACK ??? {RESET}"
+        pwr_badge = f"{BG_GRAY}{FG_WHITE} {ic_unk} TRACK ??? {RESET}"
 
     mode_badge = (
         f"{FG_YELLOW}[CONTROL]{RESET}" if state.control_enabled else f"{FG_GRAY}[MONITOR]{RESET}"
     )
 
-    lines.append(box_top("🚂 Märklin 60117 CAN Monitor", width, FG_CYAN))
+    lines.append(box_top(title_str, width, FG_CYAN))
     header_l1 = (
         f"{link_badge} {pwr_badge}  "
         f"{FG_WHITE}{state.host}:{state.port}{RESET}  "
@@ -745,17 +785,17 @@ def render_dashboard(state: LayoutState, now: float) -> str:
 
         m_iface = m_leg.get("interface", "wlan0")
         m_st = m_leg.get("status", "UNKNOWN")
-        m_icon = "🟢" if m_st == "UP" else ("🔴" if m_st == "DOWN" else "😵")
+        m_icon = f"{FG_GREEN}{ic_ok}{RESET}" if m_st == "UP" else (f"{FG_RED}{ic_bad}{RESET}" if m_st == "DOWN" else f"{FG_YELLOW}{ic_unk}{RESET}")
         m_ssid = f" ({m_leg['ssid']})" if m_leg.get("ssid") else ""
         m_ip = m_leg.get("ip") or "N/A"
         up_ok = m_leg.get("upstream_connected", False)
-        up_txt = f"{FG_GREEN}🟢 UP{RESET}" if up_ok else f"{FG_RED}🔴 DOWN{RESET}"
+        up_txt = f"{FG_GREEN}{ic_ok} UP{RESET}" if up_ok else f"{FG_RED}{ic_bad} DOWN{RESET}"
         m_rx = m_leg.get("frames_rx", 0)
         m_tx = m_leg.get("frames_tx", 0)
 
         l_iface = l_leg.get("interface", "eth0")
         l_st = l_leg.get("status", "UNKNOWN")
-        l_icon = "🟢" if l_st == "UP" else ("🔴" if l_st == "DOWN" else "😵")
+        l_icon = f"{FG_GREEN}{ic_ok}{RESET}" if l_st == "UP" else (f"{FG_RED}{ic_bad}{RESET}" if l_st == "DOWN" else f"{FG_YELLOW}{ic_unk}{RESET}")
         l_ip = l_leg.get("ip") or state.host
         clients = l_leg.get("clients", [])
         # Show unique client IPs cleanly
@@ -968,7 +1008,8 @@ def _start_status_poller(
 
 
 def run_viewer(args: argparse.Namespace) -> int:
-    state = LayoutState(args.host, args.port, args.control)
+    use_emoji = True if args.emoji else (False if args.no_emoji else None)
+    state = LayoutState(args.host, args.port, args.control, use_emoji=use_emoji)
     status_stop = threading.Event()
     _start_status_poller(state, args.host, args.status_port, status_stop)
     sock: socket.socket | None = None
@@ -1149,6 +1190,17 @@ def main() -> int:
         "--control",
         action="store_true",
         help="Enable live control hotkeys (g=GO, Space=STOP, 1-5=DCC turnouts)",
+    )
+    emoji_group = parser.add_mutually_exclusive_group()
+    emoji_group.add_argument(
+        "--emoji",
+        action="store_true",
+        help="Force color emojis on (default: auto-detected from terminal)",
+    )
+    emoji_group.add_argument(
+        "--no-emoji",
+        action="store_true",
+        help="Use crisp single-width Unicode symbols instead of color emojis",
     )
     args = parser.parse_args()
     return run_viewer(args)
