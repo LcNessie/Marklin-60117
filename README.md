@@ -1,6 +1,6 @@
-# Märklin 60117 Bridge (`fresh-start`)
+# Märklin 60117 Bridge
 
-A clean, minimal, stdlib-only Python TCP bridge connecting devices on your home LAN (PCs, Rocrail/iTrain, and even a **60667 Mobile Station WLAN** on home Wi-Fi) to a Märklin 60117 WLAN-Box via a Raspberry Pi.
+A clean, minimal, stdlib-only Python TCP bridge connecting devices on your home LAN (PCs, Rocrail/iTrain, and even a **60667 Mobile Station WLAN** on home Wi-Fi) to a Märklin 60117 WLAN-Box via a Raspberry Pi — complete with a live terminal dashboard (`mbviewer.py`).
 
 ## What We Proved (`probe.py` & Live Hardware)
 
@@ -14,10 +14,10 @@ A clean, minimal, stdlib-only Python TCP bridge connecting devices on your home 
 ## Files
 
 - `can_frame.py` — 13-byte Märklin CAN frame builder & decoder (`0x0010` Gleisbox, `0x0033` MS2, `0x0035` MS WLAN, etc.)
-- `bridge.py` — Minimal `asyncio` TCP-to-TCP CAN bridge with auto-reconnect, non-reflecting peer fan-out, and optional size-capped rotating log file (`--log-file`)
+- `bridge.py` — Minimal `asyncio` TCP-to-TCP CAN bridge with auto-reconnect, non-reflecting peer fan-out, optional size-capped rotating log file (`--log-file`), and lightweight HTTP JSON `/status` endpoint (`:15732`)
 - `marklin-bridge.service` — Hardened `systemd` unit running non-privileged with RAM-only rotating logs (`/run/marklin-bridge/bridge.log`, zero SD card writes)
+- `mbviewer.py` — Pure-stdlib ANSI/VT100 live terminal dashboard (2-leg Pi Bridge Health, track power, CAN devices, MS2 loco roster with speed bars & functions, DCC turnouts 1–5, Clean/All Frames feed, optional `--control` mode)
 - `client.py` — Minimal PC/Pi TCP CAN test client (sends Ping or raw frames, prints live decoded frames)
-- `mbviewer.py` — Live pure-stdlib ANSI/VT100 terminal dashboard (devices, track power, MS2 loco roster with speed bars & functions, DCC turnouts, live CAN feed)
 - `probe.py` — Raspberry Pi network, routing, TCP `15731`, and UDP diagnostic tool
 
 Zero external Python packages — pure Python standard library only.
@@ -37,10 +37,16 @@ sudo systemctl enable --now /opt/marklin-bridge/Marklin-60117/marklin-bridge.ser
 sudo systemctl status marklin-bridge.service
 ```
 
-Logs rotate strictly in RAM (`tmpfs`, capped at `1 MiB` × 2 files = `2 MiB` max) with `ProtectSystem=strict` and `python3 -B` (no `.pyc` writes to the SD card):
+Logs rotate strictly in RAM (`tmpfs`, capped at `1 MiB` × 2 files = `2 MiB` max) with `ProtectSystem=strict` and `python3 -B` (zero SD card writes):
 
 ```bash
 tail -f /run/marklin-bridge/bridge.log
+```
+
+Bridge health JSON is served on port `15732` (open in a browser or `curl`):
+
+```bash
+curl http://192.168.1.160:15732/status
 ```
 
 After pulling updates that touch `marklin-bridge.service`, run:
@@ -49,33 +55,34 @@ After pulling updates that touch `marklin-bridge.service`, run:
 sudo systemctl daemon-reload && sudo systemctl restart marklin-bridge.service
 ```
 
+*(Optional appliance hardening: enable **Overlay File System** in `sudo raspi-config` → `Performance Options` so the Pi tolerates sudden power-off right alongside your layout transformer. Because logs live in `/run` and `-B` skips `.pyc` writes, `marklin-bridge.service` works out of the box on a read-only root.)*
+
 ### 2. Run Manually on the Pi (Foreground / Debugging)
 
 ```bash
 python3 bridge.py --marklin-ip 192.168.160.1 --listen-host 0.0.0.0 --listen-port 15731
 ```
 
-*(Optional flags: `--quiet` to suppress per-frame logs, `--log-file PATH` and `--log-max-bytes N` for rotating file logs.)*
+*(Optional flags: `--quiet`, `--log-file PATH`, `--log-max-bytes N`, `--status-port 15732` (`0` to disable), `--marklin-iface wlan0`, `--home-iface eth0`.)*
 
-### 3. Test from Your PC (Home LAN)
-
-```powershell
-python client.py --host 192.168.1.160 --timeout 5
-```
-
-You should see the CAN Ping go out and decoded `RESP PING` frames come back from your **Gleisbox**, wired **Mobile Station 2**, and **Mobile Station WLAN (60667)**.
-
-To watch live bus traffic passively:
-
-```powershell
-python -u client.py --host 192.168.1.160 --no-ping
-```
-
-Or launch the full-screen terminal dashboard (zero external packages):
+### 3. Live Terminal Dashboard (`mbviewer.py`)
 
 ```powershell
 python mbviewer.py --host 192.168.1.160
-# Add --control to enable live hotkeys (g=GO, Space=STOP, 1-5=DCC turnouts)
+```
+
+- **Hotkeys:** `p` Ping · `r` Refresh MS2 roster · `f` Toggle Clean View / All Frames · `c` Clear log · `q` Quit
+- **Control mode:** add `--control` to unlock `g` (Track GO), `Space` (Track STOP), and `1`–`5` (toggle DCC turnouts 1–5)
+- **Terminal styles:** auto-detects modern terminals (`--emoji` for Windows Terminal / IDE / Linux SSH), classic Windows CMD/PowerShell (`--no-emoji`, CP437-safe), or `--ascii`
+
+### 4. Simple CLI Test & External Clients
+
+```powershell
+# Quick 5-second Ping test:
+python client.py --host 192.168.1.160 --timeout 5
+
+# Passive raw CAN stream:
+python -u client.py --host 192.168.1.160 --no-ping
 ```
 
 To connect a **60667 MS WLAN** over home Wi-Fi, or **Rocrail** (`mbus`) / **iTrain**, point it at `<Pi eth0 IP>:15731` (e.g. `192.168.1.160:15731`) over **TCP**.
