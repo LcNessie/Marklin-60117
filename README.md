@@ -94,3 +94,14 @@ To connect a **60667 MS WLAN** over home Wi-Fi, or **Rocrail** (`mbus`) / **iTra
 ```bash
 python3 probe.py --ip 192.168.160.1 --listen 8
 ```
+
+---
+
+## Tests
+
+Zero-dependency `unittest` regression suite (real captured CAN frames, real loopback TCP sockets, CP437 & box-alignment checks):
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
