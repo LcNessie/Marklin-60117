@@ -427,6 +427,12 @@ class LayoutState:
             self.rx_times.popleft()
         return len(self.rx_times) / 5.0
 
+    def upstream_up(self, now: float) -> bool | None:
+        """Return upstream 60117 TCP state from /status, or None if unavailable."""
+        if self.bridge_status and (now - self.bridge_status_ts) < 10.0:
+            return bool(self.bridge_status.get("marklin", {}).get("upstream_connected", False))
+        return None
+
     def _ensure_loco(self, uid: int) -> LocoInfo:
         loco = self.locos.get(uid)
         if loco is None:
@@ -788,18 +794,22 @@ def render_dashboard(state: LayoutState, now: float) -> str:
     lines: list[str] = []
 
     # --- 1. Header Bar ---
-    if state.connected:
-        link_badge = f"{BG_GREEN}{FG_WHITE}{BOLD} {g.ok} LINK UP {RESET}"
-    else:
+    up = state.upstream_up(now)
+    if not state.connected:
         link_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} RECONNECTING {RESET}"
+    elif up is False:
+        link_badge = f"{BG_YELLOW}{FG_BLACK} {g.warn} 60117 DOWN {RESET}"
+    else:
+        link_badge = f"{BG_GREEN}{FG_WHITE}{BOLD} {g.ok} LINK UP {RESET}"
 
-    if state.track_power == "GO":
+    effective_pwr = "UNKNOWN" if (not state.connected or up is False) else state.track_power
+    if effective_pwr == "GO":
         pwr_badge = f"{BG_GREEN}{FG_WHITE}{BOLD} {g.ok} TRACK GO {RESET}"
-    elif state.track_power == "STOP":
+    elif effective_pwr == "STOP":
         pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.bad} TRACK STOP {RESET}"
-    elif state.track_power == "HALT":
+    elif effective_pwr == "HALT":
         pwr_badge = f"{BG_YELLOW}{FG_BLACK} {g.warn} TRACK HALT {RESET}"
-    elif state.track_power == "OVERLOAD":
+    elif effective_pwr == "OVERLOAD":
         pwr_badge = f"{BG_RED}{FG_WHITE}{BOLD} {g.fire} OVERLOAD {RESET}"
     else:
         pwr_badge = f"{BG_GRAY}{FG_WHITE} {g.unk} TRACK ??? {RESET}"
@@ -1080,6 +1090,7 @@ def run_viewer(args: argparse.Namespace) -> int:
     rx_buf = b""
     next_connect_at = 0.0
     pending_roster_at = 0.0
+    last_upstream_up: bool | None = None
     pending_coil_offs: list[tuple[float, int, int]] = []  # (due_ts, uid, pos)
 
     with TerminalIO() as term:
@@ -1115,6 +1126,26 @@ def run_viewer(args: argparse.Namespace) -> int:
                         state.connected = False
                         state.conn_error = f"Connect failed: {exc}"
                         next_connect_at = now + 2.0
+                        dirty = True
+
+                # Track upstream 60117 transitions from /status (clear stale state & auto-refresh)
+                up_now = state.upstream_up(now)
+                if up_now is not None and up_now != last_upstream_up:
+                    prev_up = last_upstream_up
+                    last_upstream_up = up_now
+                    if not up_now:
+                        state.track_power = "UNKNOWN"
+                        if prev_up is True:
+                            state.add_event(f"{FG_YELLOW}LINK  {RESET} 60117 upstream is DOWN")
+                        dirty = True
+                    elif prev_up is False and sock is not None and state.connected:
+                        state.add_event(f"{FG_GREEN}LINK  {RESET} 60117 upstream is UP — refreshing bus")
+                        send_frame(sock, state, make_ping(hash_val=VIEWER_HASH))
+                        send_frame(
+                            sock, state, make_frame(0x00, b"\x00\x00\x00\x00", hash_val=VIEWER_HASH, dlc=4)
+                        )
+                        if not state.locos:
+                            pending_roster_at = now + 0.35
                         dirty = True
 
                 # Delayed roster request after initial Ping
@@ -1154,6 +1185,7 @@ def run_viewer(args: argparse.Namespace) -> int:
                             state.add_event(f"{FG_RED}LINK  {RESET} Disconnected: {exc}")
                             state.conn_error = str(exc)
                             state.connected = False
+                            state.track_power = "UNKNOWN"
                             try:
                                 sock.close()
                             except OSError:

@@ -171,6 +171,16 @@ class TestMbviewerRendering(unittest.TestCase):
         rendered = m.ANSI_RE.sub("", m.render_dashboard(st, time.monotonic()))
         rendered.encode("ascii")
 
+    def test_upstream_down_shows_60117_down_and_unknown_track_power(self) -> None:
+        """When Pi is up but 60117 is down, header must not show LINK UP or stale TRACK GO/STOP."""
+        st = self._populated_state("emoji")
+        st.bridge_status["marklin"]["upstream_connected"] = False
+        rendered = m.ANSI_RE.sub("", m.render_dashboard(st, time.monotonic()))
+        self.assertIn("60117 DOWN", rendered)
+        self.assertNotIn("LINK UP", rendered)
+        self.assertIn("TRACK ???", rendered)
+        self.assertNotIn("TRACK GO", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
